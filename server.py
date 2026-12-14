@@ -649,7 +649,8 @@ def parse_gonote_article(raw):
     """gonote の記事データ (window.__INITIAL_DATA__) から定石カードを抽出する。
 
     記事は「見出し → カード表 (#, 定石カード名称, 属性, 配置) → 碁盤 (分岐つき SGF)」の繰り返しで、
-    SGF の各分岐の最終手にカード名がコメントとして付いている。
+    SGF の各分岐の最終手にカード名がコメントとして付いている。直前にカード表のない碁盤
+    （記事末尾の、全部を統合した碁盤など）は参考の碁盤として無視する。
     該当する構造が無ければ None を返す。
     """
     m = re.search(r"window\.__INITIAL_DATA__\s*=\s*(\{.*?\});?\s*</script>", raw, re.S)
@@ -724,7 +725,9 @@ def parse_gonote_article(raw):
                     warnings.append(f"[{section}] 「{cells[ci_name]}」の属性/配置が不明です: {cells[ci_attr]} / {cells[ci_slot]}")
                 table_rows.append((cells[ci_name], attr, slot))
         elif kind == "go-board" and it.get("sgf"):
-            flush(it)
+            # 直前にカード表のない碁盤（記事末尾の、全部を統合した碁盤など）はカードを持たないので無視する
+            if table_rows:
+                flush(it)
     if table_rows:
         flush(None)
     return cards, warnings
