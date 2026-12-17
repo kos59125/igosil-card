@@ -103,8 +103,11 @@ label { cursor: pointer; }
 .cp-qr { color: #c98a00; font-weight: 600; }
 .cp-qg:hover, .cp-q:hover .attr { filter: brightness(.95); background: var(--bg); }
 /* 動物のピルは属性と同じ色（地・宙・海） */
-.cp-qg.g-chi, .cp-chip.g-chi { background: var(--chi); } .cp-qg.g-chu, .cp-chip.g-chu { background: var(--chu); } .cp-qg.g-umi, .cp-chip.g-umi { background: var(--umi); }
-.cp-qg.g-chi, .cp-qg.g-chu, .cp-qg.g-umi, .cp-chip.g-chi, .cp-chip.g-chu, .cp-chip.g-umi { color: #1f2328; border-color: transparent; }
+/* 属性のバッジより薄く（背景色と混ぜる）。文字はテーマの色にして、ダークでも読めるようにする */
+.cp-qg.g-chi, .cp-chip.g-chi { background: color-mix(in srgb, var(--chi) 45%, var(--panel)); border-color: color-mix(in srgb, var(--chi) 70%, var(--panel)); }
+.cp-qg.g-chu, .cp-chip.g-chu { background: color-mix(in srgb, var(--chu) 45%, var(--panel)); border-color: color-mix(in srgb, var(--chu) 70%, var(--panel)); }
+.cp-qg.g-umi, .cp-chip.g-umi { background: color-mix(in srgb, var(--umi) 45%, var(--panel)); border-color: color-mix(in srgb, var(--umi) 70%, var(--panel)); }
+.cp-qg.g-chi, .cp-qg.g-chu, .cp-qg.g-umi, .cp-chip.g-chi, .cp-chip.g-chu, .cp-chip.g-umi { color: var(--text); }
 .cp-qg.g-chi:hover, .cp-qg.g-chu:hover, .cp-qg.g-umi:hover { filter: brightness(.92); }
 /* 一覧の最大の高さは開くときに画面の空きから決める。ボタン部分は固定し、一覧だけをスクロール */
 .cp-pop:not([hidden]) { display: flex; flex-direction: column; overflow: hidden; }
