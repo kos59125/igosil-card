@@ -200,7 +200,7 @@ class CardPicker {
     const wrap = this.el.querySelector('.cp-chips');
     const show = this.isOpen || this.mode === 'filter';
     wrap.innerHTML = show ? this.chips.map((c, i) =>
-      `<span class="cp-chip ${c.kind === 'attr' ? 'attr ' + CardPicker.esc(c.value) : ''}${c.kind === 'card' ? ' card' : ''}">${CardPicker.esc(c.label)}<span class="cp-chip-x" data-i="${i}" title="条件を外す">×</span></span>`).join('') : '';
+      `<span class="cp-chip ${c.kind === 'attr' ? 'attr ' + CardPicker.esc(c.value) : ''}${c.kind === 'card' ? ' card' : ''}${c.kind === 'group' ? CardPicker.groupColor(c.attr) : ''}">${CardPicker.esc(c.label)}<span class="cp-chip-x" data-i="${i}" title="条件を外す">×</span></span>`).join('') : '';
     this.input.placeholder = this.chips.length ? '' : this.placeholder;
   }
   renderQuick() {
@@ -211,7 +211,7 @@ class CardPicker {
     const on = (kind, value) => this.chips.some((c) => c.kind === kind && c.value === value);
     this.el.querySelector('.cp-quick').innerHTML =
       `<div><span class="cp-muted">属性:</span> ${attrs.map((a) => `<span class="cp-q${on('attr', a) ? ' on' : ''}" data-kind="attr" data-value="${CardPicker.esc(a)}">${CardPicker.badge(a)}</span>`).join(' ')}</div>
-       <div><span class="cp-muted">動物:</span> ${groups.map(([g, a]) => `<span class="cp-q cp-qg${on('group', g) ? ' on' : ''}" data-kind="group" data-value="${CardPicker.esc(g)}" title="${CardPicker.esc(a || '')}">${CardPicker.esc(g)}</span>`).join('')}</div>` +
+       <div><span class="cp-muted">動物:</span> ${groups.map(([g, a]) => `<span class="cp-q cp-qg${CardPicker.groupColor(a)}${on('group', g) ? ' on' : ''}" data-kind="group" data-value="${CardPicker.esc(g)}" title="${CardPicker.esc(a || '')}">${CardPicker.esc(g)}</span>`).join('')}</div>` +
       // 絞り込み専用ではランクの行を常に出す（ランクはカード一覧で設定）
       (this.mode === 'filter' || this._items.some((x) => x.rank)
         ? `<div><span class="cp-muted">ランク:</span> ${[1, 2, 3, 4, 5].map((n) => `<span class="cp-q cp-qg cp-qr${on('rank', n) ? ' on' : ''}" data-kind="rank" data-value="${n}">★${n}</span>`).join('')}
@@ -258,7 +258,7 @@ class CardPicker {
         const gClosed = !filtering && this.collapsed.has(gKey);
         const desc = list[0].groupLabel && list[0].groupLabel !== group ? list[0].groupLabel.replace(/^[^（]*/, '') : '';
         parts.push(`<div class="cp-h cp-h2" data-toggle="${E(gKey)}"><span class="cp-tw">${gClosed ? '▸' : '▾'}</span>
-          <span class="cp-q cp-qg" data-kind="group" data-value="${E(group)}" title="この動物で絞り込む">${E(group)}</span><span class="cp-muted">${E(desc)} ${list.length}</span></div>`);
+          <span class="cp-q cp-qg${CardPicker.groupColor(attr)}" data-kind="group" data-value="${E(group)}" title="この動物で絞り込む">${E(group)}</span><span class="cp-muted">${E(desc)} ${list.length}</span></div>`);
         if (gClosed) continue;
         for (const x of list) {
           const sel = this.mode === 'filter' ? this.chips.some((c) => c.kind === 'card' && c.value === x.id) : x.id === this._value;
@@ -308,7 +308,9 @@ class CardPicker {
     } else {
       // 動物も排他（1 つだけ）
       this.chips = this.chips.filter((c) => c.kind !== 'group');
-      this.chips.push({ kind, value, label: value });
+      // 動物は属性の色で表示するので、属性も覚えておく
+      const attr = kind === 'group' ? (this._items || []).find((x) => x.group === value)?.attr : undefined;
+      this.chips.push({ kind, value, label: value, ...(attr ? { attr } : {}) });
     }
     this.input.value = '';
     this.active = -1;
@@ -345,5 +347,7 @@ class CardPicker {
   /** ランクの条件に合うか（ランク未設定のカードは合わない） */
   static rankOk(rank, chip) { return !!rank && (chip.op === 'ge' ? rank >= chip.value : rank === chip.value); }
   static esc(s) { return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+  /** 動物（定石グループ）のピルを、その属性と同じ色にするクラス（地・宙・海） */
+  static groupColor(attr) { return ({ 地: ' g-chi', 宙: ' g-chu', 海: ' g-umi' })[attr] || ''; }
   static badge(attr) { return attr ? `<span class="attr ${CardPicker.esc(attr)}">${CardPicker.esc(attr)}</span>` : '<span class="cp-muted">属性不明</span>'; }
 }
