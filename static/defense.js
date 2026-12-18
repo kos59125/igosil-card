@@ -652,16 +652,7 @@
     return performance.now() - t;
   }
 
-  // ---- キャッシュ（セッション内）。中止した場合も評価済みの組を保存し、再実行で続きから ---------------
-  const sig = (p) => { const c = cardById(p.id); return [c.name, c.attr, c.slot, p.flip, c.moves]; };
-  function cacheKeyOf(cand) {
-    return optCache.key({
-      kind: 'defense-v3', engine: { engine: engineInfo.engine, version: engineInfo.version, model: engineInfo.model },
-      visits: +$('#visits').value || 1, komi: KOMI, rules: 'japanese',
-      items: cand.items.map((it) => [sig(it.a), sig(it.b)]),
-      ...(cand.quick ? { quick: true } : { oppA: cand.oppA.map(sig), oppB: cand.oppB.map(sig) }),
-    });
-  }
+  // 評価済みの局面は index.html の resultSaver / storeCtx でサーバー（data/results.sqlite）に保存し、次の実行で続きから使う
   const cellKey = (a, b) => `${a.id}|${a.flip ? 1 : 0}|${b.id}`;
 
   // ---- 本体 -----------------------------------------------------------------
@@ -777,8 +768,6 @@
   async function runSearch(cand, { keepLog = false, stage = null } = {}) {
     const { myA, myB, items, oppA, oppB, pair, quick } = cand;
     await refreshEngineInfo();
-    const cacheKey = cacheKeyOf(cand);
-    const saved = optCache.get(cacheKey);
     clearDefense({ keepLog });
     const run = st.run;
     const alive = () => run === st.run;
@@ -820,24 +809,10 @@
       resp: p.best?.TL || p.best?.BR ? { TL: p.best.TL, BR: p.best.BR } : null, n: p.n, total: p.total, complete: p.complete });
     const cells = () => new Map(pairs.filter((p) => p.best).map((p) => [p.key, cellOf(p)]));
 
-    // 前回の続き: 組の値（これまでの最悪ケース）と、全応手を評価済みの組を引き継ぐ
-    if (saved) {
-      for (const c of saved.cells) {
-        const p = pairByKey.get(cellKey(c.a, c.b));
-        if (!p || c.v == null) continue;
-        p.best = { x: c.v, lead: c.lead, TL: c.resp?.TL, BR: c.resp?.BR };
-        if (c.complete) { p.complete = true; p.n = p.total = c.total || 0; L.complete++; if (quick) L.done++; }
-        L.touched++;
-        sMine.set(p.a.id, Math.min(sMine.get(p.a.id), c.v));
-        sMine.set(p.b.id, Math.min(sMine.get(p.b.id), c.v));
-        updateBest(p);
-      }
-      log(`前回の続きから再開します（評価済みの組 ${L.touched}、全応手を評価済み ${L.complete}）`, run);
-    }
-    const save = () => optCache.set(cacheKey, {
-      savedAt: new Date().toLocaleTimeString('ja-JP', { hour12: false }),
-      cells: pairs.filter((p) => p.best).map((p) => { const c = cellOf(p); return { a: c.a, b: c.b, v: c.v, lead: c.lead, resp: c.resp, complete: c.complete, total: c.total }; }),
-    });
+    // 計算した局面は、挑戦の最適化と同じ保存（data/results.sqlite）に組ごとに書く。
+    // 防御の組（右上・左下）× 相手の応手（左上・右下）は、挑戦の「相手の配置」× 自分の組み合わせと同じ局面
+    const saver = resultSaver();
+    const save = () => saver.flush();
 
     /** 組の準備: 防御側と衝突しない応手だけに絞る */
     const prepare = (p) => {
@@ -857,6 +832,48 @@
       p.n++; L.done++;
       if (p.n >= p.total && !p.complete) { p.complete = true; L.complete++; }
     };
+
+    // 保存済みの結果（挑戦・防御で以前に計算した局面）を組ごとに読み込み、評価済みとして扱う
+    {
+      const ctxs = pairs.map((p) => storeCtx(p.a, p.b));
+      const byCtx = new Map(pairs.map((p, i) => [ctxs[i], p]));
+      const t = performance.now();
+      let rows = [];
+      try {
+        for (let i = 0; i < ctxs.length; i += 1000) rows = rows.concat((await api('POST', '/api/results/get_many', { ctxs: ctxs.slice(i, i + 1000) })).rows || []);
+      } catch (e) { log('保存済みの結果を読み込めませんでした: ' + e.message, run); }
+      if (!alive()) return;
+      const idxA = new Map(oppA.map((x, k) => [cardKey(x), k])), idxB = new Map(oppB.map((x, k) => [cardKey(x), k]));
+      let used = 0;
+      for (const [ctx, tl, br, wr, lead] of rows) {
+        const p = byCtx.get(ctx);
+        if (!p || p.complete) continue;
+        if (quick) {
+          if (tl !== '-' || br !== '-') continue;
+          p.complete = true; p.n = p.total = 1; L.done++; L.touched++; L.complete++; used++;
+          p.best = { x: 1 - wr, lead: -lead, TL: null, BR: null };
+          updateBest(p);
+          continue;
+        }
+        const ci = idxA.get(tl), di = idxB.get(br);
+        if (ci == null || di == null) continue;  // 今回の相手の候補にない・手順が変わったカード
+        if (!p.prepared) prepare(p);
+        if (p.complete) continue;
+        const bit = ci * nD + di;
+        if (p.seen[bit >> 3] & (1 << (bit & 7))) continue;
+        if (!p.tls.includes(ci) || !p.brs.includes(di)) continue;
+        p.seen[bit >> 3] |= 1 << (bit & 7);
+        finishOne(p); used++;
+        const x = 1 - wr;
+        if (!p.best) L.touched++;
+        if (!p.best || x < p.best.x) p.best = { x, lead: -lead, TL: oppA[ci], BR: oppB[di] };
+        sMine.set(p.a.id, Math.min(sMine.get(p.a.id), x));
+        sMine.set(p.b.id, Math.min(sMine.get(p.b.id), x));
+        tTL[ci] = Math.max(tTL[ci], wr); tBR[di] = Math.max(tBR[di], wr);
+        updateBest(p);
+      }
+      if (used) log(`保存済みの結果を使います: ${used.toLocaleString()} 局面（評価済みの組 ${L.touched}、全応手を評価済み ${L.complete}。${fmtSec((performance.now() - t) / 1000)}）`, run);
+    }
     /** 組 p に対する相手の応手を 1 つサンプリング（評価済み・予約済みと、左上・右下の衝突は除く） */
     const sampleReply = (p) => {
       const tryIdx = (ci, di) => {
@@ -906,6 +923,7 @@
       L.done++;
       if (r.error) { errors++; return; }
       L.evals++; L.touched++; L.complete++;
+      saver.add(job.pl, r);
       p.best = { x: 1 - r.winrateWhite, lead: -r.scoreLeadWhite, TL: null, BR: null };
       updateBest(p);
     };
@@ -929,6 +947,7 @@
       finishOne(p);
       if (r.error) { errors++; return; }
       L.evals++;
+      saver.add(job.pl, r);
       const x = 1 - r.winrateWhite;
       if (!p.best) L.touched++;
       if (!p.best || x < p.best.x) p.best = { x, lead: -r.scoreLeadWhite, TL: job.pl.TL, BR: job.pl.BR };

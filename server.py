@@ -468,16 +468,33 @@ def results_get(ctx):
             con.close()
 
 
+def results_get_many(ctxs):
+    """複数の ctx の保存済みの結果: [[ctx, tl, br, 白勝率, 白リード], ...]（防御で自分の組ごとに引く）"""
+    out = []
+    ctxs = [str(c) for c in ctxs or []][:20000]
+    with RESULTS_LOCK:
+        con = _results_db()
+        try:
+            for i in range(0, len(ctxs), 500):
+                part = ctxs[i:i + 500]
+                q = "SELECT ctx, tl, br, wr, lead FROM results WHERE ctx IN (%s)" % ",".join("?" * len(part))
+                out.extend(list(r) for r in con.execute(q, part))
+        finally:
+            con.close()
+    return out
+
+
 def results_put(ctx, rows):
-    """結果を保存する。同じ組み合わせ（tl, br）は新しい結果で上書き"""
+    """結果を保存する。同じ組み合わせ（tl, br）は新しい結果で上書き。
+    ctx が None のときは、各行の先頭に ctx を付ける（[ctx, tl, br, 白勝率, 白リード]）"""
     at = time.strftime("%Y-%m-%d %H:%M")
     clean = []
     for r in rows or []:
-        tl, br, wr, lead = r[:4]
+        c, (tl, br, wr, lead) = (ctx, r[:4]) if ctx is not None else (r[0], r[1:5])
         wr, lead = float(wr), float(lead)
         if not 0 <= wr <= 1:
             raise ValueError("勝率が範囲外です")
-        clean.append((str(ctx), str(tl)[:200], str(br)[:200], wr, lead, at))
+        clean.append((str(c), str(tl)[:200], str(br)[:200], wr, lead, at))
     with RESULTS_LOCK:
         con = _results_db()
         try:
@@ -1001,10 +1018,13 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._analyze()
             if self.path == "/api/results/get":
                 return self._json({"rows": results_get(self._body().get("ctx", ""))})
+            if self.path == "/api/results/get_many":
+                return self._json({"rows": results_get_many(self._body().get("ctxs"))})
             if self.path == "/api/results/put":
                 body = self._body()
                 try:
-                    n = results_put(body.get("ctx", ""), body.get("rows"))
+                    # ctx を省くと、行ごとの ctx で保存する（防御のように相手の配置が組ごとに違うとき）
+                    n = results_put(body.get("ctx"), body.get("rows"))
                 except (ValueError, TypeError) as e:
                     return self._json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
                 return self._json({"ok": True, "count": n})

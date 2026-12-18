@@ -1294,28 +1294,41 @@ const opponentSig = () => JSON.stringify([placement.TR, placement.BL]);
 // 相手のカードを選んだときにすぐ表示する。再計算した組み合わせは新しい結果で上書きする。
 // カードのキーには手順の指紋を含めるので、カードの手順が変わった古い結果は使わない
 // ---------------------------------------------------------------------------
-const movesHash = (c) => optCache.key({ m: c.moves }).slice('igosil.opt.'.length);
+const movesHashMemo = new WeakMap();  // カード（読み込み直すと別のオブジェクト）→ 手順の指紋
+const movesHash = (c) => {
+  let h = movesHashMemo.get(c);
+  if (!h) { h = optCache.key({ m: c.moves }).slice('igosil.opt.'.length); movesHashMemo.set(c, h); }
+  return h;
+};
 const cardKey = (p) => { const c = p && cardById(p.id); return c ? `${p.id}:${p.flip ? 1 : 0}:${movesHash(c)}` : '-'; };
-function storeCtx() {
+/** 保存のキー: 右上・左下（防御側）のカード・エンジン・visits・コミ。防御の最適化でも、自分の組ごとに同じキーで読み書きする */
+function storeCtx(TR = placement.TR, BL = placement.BL) {
   return optCache.key({ kind: 'challenge-v1', engine: { engine: engineInfo.engine, version: engineInfo.version, model: engineInfo.model },
-    visits: +$('#visits').value || 1, komi: KOMI, rules: 'japanese', TR: cardKey(placement.TR), BL: cardKey(placement.BL) }).slice('igosil.opt.'.length);
+    visits: +$('#visits').value || 1, komi: KOMI, rules: 'japanese', TR: cardKey(TR), BL: cardKey(BL) }).slice('igosil.opt.'.length);
 }
-/** 結果を少しずつまとめて保存する */
-function resultSaver(ctx) {
+/** 結果を少しずつまとめて保存する。add(局面の配置, 解析結果)。キーは配置の右上・左下から作る */
+function resultSaver() {
   let buf = [], timer = 0;
   const flush = () => {
     clearTimeout(timer); timer = 0;
     if (!buf.length) return Promise.resolve();
     const rows = buf; buf = [];
-    return api('POST', '/api/results/put', { ctx, rows }).catch((e) => console.warn('結果を保存できませんでした: ' + e.message));
+    return api('POST', '/api/results/put', { rows }).catch((e) => console.warn('結果を保存できませんでした: ' + e.message));
   };
   return {
-    add(r) {
-      buf.push([cardKey(r.pl.TL), cardKey(r.pl.BR), Math.round(r.winrateWhite * 1e5) / 1e5, Math.round(r.scoreLeadWhite * 100) / 100]);
+    add(pl, r) {
+      buf.push([storeCtx(pl.TR, pl.BL), cardKey(pl.TL), cardKey(pl.BR), Math.round(r.winrateWhite * 1e5) / 1e5, Math.round(r.scoreLeadWhite * 100) / 100]);
       if (buf.length >= 500) flush(); else if (!timer) timer = setTimeout(flush, 3000);
     },
     flush,
   };
+}
+/** 保存済みの結果のキー（"id:向き:指紋" / "-"）を配置に戻す。カードがない・手順が変わったものは ok: false */
+function parseCardKey(k) {
+  if (k === '-') return { ok: true, p: null };
+  const [id, f, h] = k.split(':');
+  const c = cardById(id);
+  return c && !c.retired && movesHash(c) === h ? { ok: true, p: { id, flip: f === '1' } } : { ok: false };
 }
 let storedSeq = 0;
 /** 今の相手の配置の保存済みの結果を、結果の表に出す */
@@ -1326,12 +1339,7 @@ async function loadStoredResults() {
   let rows;
   try { rows = (await api('POST', '/api/results/get', { ctx })).rows || []; } catch { return; }
   if (seq !== storedSeq || optRunning || ctx !== storeCtx() || lastResults.length) return;
-  const parse = (k) => {
-    if (k === '-') return { ok: true, p: null };
-    const [id, f, h] = k.split(':');
-    const c = cardById(id);
-    return c && !c.retired && movesHash(c) === h ? { ok: true, p: { id, flip: f === '1' } } : { ok: false };
-  };
+  const parse = parseCardKey;
   let latest = '';
   const list = [];
   for (const [tl, br, wr, lead, at] of rows) {
@@ -1371,8 +1379,8 @@ async function optimize() {
 
     const base = { TR: placement.TR, BL: placement.BL };
     // 計算した結果は組み合わせごとにローカルへ保存する（同じ組み合わせは新しい結果で上書き）
-    const saver = resultSaver(storeCtx());
-    const ctx = { log, alive, onResult: (r) => { insertResult(r); saver.add(r); } };
+    const saver = resultSaver();
+    const ctx = { log, alive, onResult: (r) => { insertResult(r); saver.add(r.pl, r); } };
     log('最適化開始');
     const pls = [];
     for (const a of tl) for (const b of br) pls.push({ ...base, TL: a, BR: b });
