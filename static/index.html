@@ -1010,8 +1010,10 @@ function renderAll() {
 }
 function onPlacementChange() {
   // 相手の配置が変わったら、前の解析結果・ログは条件が違うのでクリアする
-  if (lastOpponentSig !== null && opponentSig() !== lastOpponentSig) clearOptimization();
+  const oppChanged = lastOpponentSig !== null && opponentSig() !== lastOpponentSig;
+  if (oppChanged) clearOptimization();
   lastOpponentSig = opponentSig();
+  if (oppChanged) loadStoredResults();
   const notes = enforcePlacementRules();
   store.set('placement', placement);
   syncCornerInputs();
@@ -1231,19 +1233,6 @@ const engineText = () => {
   if (e.engine === 'mock') return 'モックエンジン';
   return `KataGo ${e.version || '（バージョン不明）'} / モデル ${e.model || '（不明）'}`;
 };
-/** 結果に影響する入力パラメーター（キャッシュのキーとログの両方に使う） */
-function optimizationParams(tl, br) {
-  const cardSig = (p) => { if (!p) return null; const c = cardById(p.id); return [c.name, c.attr, c.slot, p.flip, c.moves]; };
-  return {
-    engine: { engine: engineInfo.engine, version: engineInfo.version, model: engineInfo.model },
-    visits: +$('#visits').value || 1, komi: KOMI, rules: 'japanese',
-    opponent: { TR: cardSig(placement.TR), BL: cardSig(placement.BL) },
-    attrs: $$('.attr-filter').filter((x) => x.checked).map((x) => x.value),
-    ownedOnly: $('#owned-only').checked, minRank: +$('#min-rank').value || 0, tryFlip: $('#try-flip').checked,
-    fixed: { TL: $('#fix-tl').checked ? cardSig(placement.TL) || 'none' : null, BR: $('#fix-br').checked ? cardSig(placement.BR) || 'none' : null },
-    candidates: { TL: tl.map(cardSig), BR: br.map(cardSig) },
-  };
-}
 /** 入力パラメーターの説明（ログと結果欄に表示） */
 function describeParams(tl, br) {
   const attrs = $$('.attr-filter').filter((x) => x.checked).map((x) => x.value).join('・') || 'なし';
@@ -1298,6 +1287,63 @@ function clearOptimization() {
   $('#btn-optimize').disabled = false; $('#btn-cancel').disabled = true;
 }
 const opponentSig = () => JSON.stringify([placement.TR, placement.BL]);
+
+// ---------------------------------------------------------------------------
+// 挑戦の最適化の結果の保存（サーバーの data/results.sqlite。git の管理対象外）
+// 相手の配置（右上・左下）・エンジン・visits・コミごとに、挑戦側の組み合わせ（左上 × 右下）の結果を残し、
+// 相手のカードを選んだときにすぐ表示する。再計算した組み合わせは新しい結果で上書きする。
+// カードのキーには手順の指紋を含めるので、カードの手順が変わった古い結果は使わない
+// ---------------------------------------------------------------------------
+const movesHash = (c) => optCache.key({ m: c.moves }).slice('igosil.opt.'.length);
+const cardKey = (p) => { const c = p && cardById(p.id); return c ? `${p.id}:${p.flip ? 1 : 0}:${movesHash(c)}` : '-'; };
+function storeCtx() {
+  return optCache.key({ kind: 'challenge-v1', engine: { engine: engineInfo.engine, version: engineInfo.version, model: engineInfo.model },
+    visits: +$('#visits').value || 1, komi: KOMI, rules: 'japanese', TR: cardKey(placement.TR), BL: cardKey(placement.BL) }).slice('igosil.opt.'.length);
+}
+/** 結果を少しずつまとめて保存する */
+function resultSaver(ctx) {
+  let buf = [], timer = 0;
+  const flush = () => {
+    clearTimeout(timer); timer = 0;
+    if (!buf.length) return Promise.resolve();
+    const rows = buf; buf = [];
+    return api('POST', '/api/results/put', { ctx, rows }).catch((e) => console.warn('結果を保存できませんでした: ' + e.message));
+  };
+  return {
+    add(r) {
+      buf.push([cardKey(r.pl.TL), cardKey(r.pl.BR), Math.round(r.winrateWhite * 1e5) / 1e5, Math.round(r.scoreLeadWhite * 100) / 100]);
+      if (buf.length >= 500) flush(); else if (!timer) timer = setTimeout(flush, 3000);
+    },
+    flush,
+  };
+}
+let storedSeq = 0;
+/** 今の相手の配置の保存済みの結果を、結果の表に出す */
+async function loadStoredResults() {
+  const seq = ++storedSeq;
+  if (optRunning || !cards.length || !(placement.TR || placement.BL)) return;
+  const ctx = storeCtx();
+  let rows;
+  try { rows = (await api('POST', '/api/results/get', { ctx })).rows || []; } catch { return; }
+  if (seq !== storedSeq || optRunning || ctx !== storeCtx() || lastResults.length) return;
+  const parse = (k) => {
+    if (k === '-') return { ok: true, p: null };
+    const [id, f, h] = k.split(':');
+    const c = cardById(id);
+    return c && !c.retired && movesHash(c) === h ? { ok: true, p: { id, flip: f === '1' } } : { ok: false };
+  };
+  let latest = '';
+  const list = [];
+  for (const [tl, br, wr, lead, at] of rows) {
+    const a = parse(tl), b = parse(br);
+    if (!a.ok || !b.ok) continue;
+    list.push({ pl: { TR: placement.TR, BL: placement.BL, TL: a.p, BR: b.p }, winrateWhite: wr, scoreLeadWhite: lead });
+    if (at > latest) latest = at;
+  }
+  if (!list.length) return;
+  renderResults(list, `保存済みの結果（${list.length.toLocaleString()} 通り、最終更新 ${latest}）`);
+  $('#opt-info').textContent = `保存済み ${list.length.toLocaleString()} 通り（「最適な配置を探す」で再計算すると上書き）`;
+}
 let lastOpponentSig = null;
 
 async function optimize() {
@@ -1323,22 +1369,10 @@ async function optimize() {
     log('入力パラメーター');
     desc.forEach((l) => log('  ' + l));
 
-    // 同じ条件の結果があれば使いまわす
-    const cacheKey = optCache.key(optimizationParams(tl, br));
-    const hit = optCache.get(cacheKey);
-    if (hit) {
-      const cached = hit.compact
-        ? hit.compact.map(([tl, tf, br, bf, w, lead]) => ({ pl: { TR: placement.TR, BL: placement.BL, TL: tl && { id: tl, flip: !!tf }, BR: br && { id: br, flip: !!bf } }, winrateWhite: w, scoreLeadWhite: lead }))
-        : hit.results;
-      renderResults(cached, `キャッシュから表示（${hit.savedAt} の解析結果）`);
-      log(`同じ条件の解析結果があるため、キャッシュから表示しました（${hit.savedAt} 解析、${hit.count} 通り、所要 ${hit.elapsed}）`);
-      info.textContent = `${hit.count} 通り評価（キャッシュ）`;
-      bar.style.width = '100%';
-      return;
-    }
-
     const base = { TR: placement.TR, BL: placement.BL };
-    const ctx = { log, alive, onResult: insertResult };
+    // 計算した結果は組み合わせごとにローカルへ保存する（同じ組み合わせは新しい結果で上書き）
+    const saver = resultSaver(storeCtx());
+    const ctx = { log, alive, onResult: (r) => { insertResult(r); saver.add(r); } };
     log('最適化開始');
     const pls = [];
     for (const a of tl) for (const b of br) pls.push({ ...base, TL: a, BR: b });
@@ -1347,22 +1381,13 @@ async function optimize() {
     pls.sort((x, y) => prio.get(y)[0] - prio.get(x)[0] || prio.get(y)[1] - prio.get(x)[1]);
     log('評価の順序: 所持カードの星の合計が高い組み合わせから（★n = n + 1 点、所持で星なし = 1 点、未所持 = 0 点。同点なら低いほうのカードの点が高い順）');
     resetResults('全探索: 解析中（結果が届くたびに順位の位置へ追加）');
-    const results = await evaluateMany(pls, (d, n) => { bar.style.width = (100 * d / n) + '%'; info.textContent = `${d} / ${n}`; }, '全探索 ', ctx);
-    const errors = results.errors || 0;
+    const results = await evaluateMany(pls, (d, n) => { bar.style.width = (100 * d / n) + '%'; info.textContent = `${d} / ${n}`; }, '全探索 ', ctx).finally(() => saver.flush());
     if (!alive()) return;
     const elapsed = fmtSec((performance.now() - t0) / 1000);
     renderResults(results, cancelOpt ? '中止（評価できた分の結果）' : '');
     info.textContent = `${cancelOpt ? '中止: ' : ''}${results.length} 通り評価（${elapsed}）`;
-    log(`最適化${cancelOpt ? '中止' : '終了'}: 合計 ${elapsed}`);
+    log(`最適化${cancelOpt ? '中止' : '終了'}: 合計 ${elapsed}（${results.length.toLocaleString()} 通りをローカルに保存）`);
     bar.style.width = '100%';
-    // 最後まで終わってエラーも無ければキャッシュする（全件を短い形で保存）
-    if (!cancelOpt && !errors) {
-      optCache.set(cacheKey, {
-        savedAt: new Date().toLocaleTimeString('ja-JP', { hour12: false }), count: results.length, elapsed,
-        compact: results.map(({ pl, winrateWhite, scoreLeadWhite }) => [pl.TL?.id ?? null, pl.TL?.flip ? 1 : 0, pl.BR?.id ?? null, pl.BR?.flip ? 1 : 0,
-          Math.round(winrateWhite * 1e5) / 1e5, Math.round(scoreLeadWhite * 100) / 100]),
-      });
-    }
   } catch (e) {
     if (!alive()) return;
     info.textContent = 'エラー: ' + e.message;
@@ -1810,12 +1835,14 @@ for (const id of SETTINGS) {
     saved[id] = el.type === 'checkbox' ? el.checked : el.value;
     store.set('settings', saved);
     if (id === 'visits' && $('#auto-eval').checked) evaluateCurrent();
+    // visits が変わると保存済みの結果も別になるので、表を出し直す
+    if (id === 'visits' && !optRunning) { clearOptimization(); loadStoredResults(); }
   });
 }
 
 initResultFilters();
 refreshStatus();
-loadCards().then(() => { igosilChanged(); if ($('#auto-eval').checked && (placement.TL || placement.TR || placement.BL || placement.BR)) evaluateCurrent(); })
+loadCards().then(() => { igosilChanged(); refreshEngineInfo().then(loadStoredResults); if ($('#auto-eval').checked && (placement.TL || placement.TR || placement.BL || placement.BR)) evaluateCurrent(); })
   .catch((e) => { $('#cards-status').textContent = 'カードの読み込みに失敗: ' + e.message; });
 </script>
 <script src="ladder.js"></script>

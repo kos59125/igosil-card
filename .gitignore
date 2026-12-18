@@ -8,3 +8,5 @@ data/ranks.json
 data/ranks.json.tmp
 data/igosil.json
 data/igosil.json.tmp
+data/results.sqlite
+data/results.sqlite-journal

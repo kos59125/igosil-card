@@ -22,6 +22,7 @@ import os
 import queue
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -39,7 +40,9 @@ DATA_DIR = os.path.join(ROOT, "data")
 CARDS_PATH = os.path.join(DATA_DIR, "cards.json")
 # 所持カードのランク（個人の情報なので定石データとは別に保存し、git の管理対象から外す）
 RANKS_PATH = os.path.join(DATA_DIR, "ranks.json")
-IGOSIL_PATH = os.path.join(DATA_DIR, "igosil.json")  # 囲碁シル AI の勝率の記録（個人のデータなので git の管理対象外）
+IGOSIL_PATH = os.path.join(DATA_DIR, "igosil.json")
+# 挑戦の最適化で計算した結果（相手の配置ごとに、挑戦側の組み合わせの勝率）。個人のデータなので git の管理対象外
+RESULTS_DB = os.path.join(DATA_DIR, "results.sqlite")  # 囲碁シル AI の勝率の記録（個人のデータなので git の管理対象外）
 CARD_SOURCE_URL = "https://gonote-app.com/article/TSqUCWy46aAwyoUyrix2"
 
 GTP_LETTERS = "ABCDEFGHJKLMNOPQRSTUVWXYZ"  # I を飛ばす
@@ -440,6 +443,49 @@ def save_igosil_record(key, wr_white, label="", placement="", ahead=""):
             json.dump({"records": records}, f, ensure_ascii=False, indent=1)
         os.replace(tmp, IGOSIL_PATH)
         return records
+
+
+RESULTS_LOCK = threading.Lock()
+
+
+def _results_db():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    con = sqlite3.connect(RESULTS_DB, timeout=30)
+    con.execute("""CREATE TABLE IF NOT EXISTS results (
+        ctx TEXT NOT NULL, tl TEXT NOT NULL, br TEXT NOT NULL,
+        wr REAL NOT NULL, lead REAL NOT NULL, at TEXT NOT NULL,
+        PRIMARY KEY (ctx, tl, br))""")
+    return con
+
+
+def results_get(ctx):
+    """ctx（相手の配置・エンジン・visits・コミから作るキー）の保存済みの結果: [[tl, br, 白勝率, 白リード, 日時], ...]"""
+    with RESULTS_LOCK:
+        con = _results_db()
+        try:
+            return [list(r) for r in con.execute("SELECT tl, br, wr, lead, at FROM results WHERE ctx = ?", (str(ctx),))]
+        finally:
+            con.close()
+
+
+def results_put(ctx, rows):
+    """結果を保存する。同じ組み合わせ（tl, br）は新しい結果で上書き"""
+    at = time.strftime("%Y-%m-%d %H:%M")
+    clean = []
+    for r in rows or []:
+        tl, br, wr, lead = r[:4]
+        wr, lead = float(wr), float(lead)
+        if not 0 <= wr <= 1:
+            raise ValueError("勝率が範囲外です")
+        clean.append((str(ctx), str(tl)[:200], str(br)[:200], wr, lead, at))
+    with RESULTS_LOCK:
+        con = _results_db()
+        try:
+            with con:
+                con.executemany("INSERT OR REPLACE INTO results (ctx, tl, br, wr, lead, at) VALUES (?, ?, ?, ?, ?, ?)", clean)
+        finally:
+            con.close()
+    return len(clean)
 
 
 def save_ranks(ranks):
@@ -953,6 +999,15 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             if self.path == "/api/analyze":
                 return self._analyze()
+            if self.path == "/api/results/get":
+                return self._json({"rows": results_get(self._body().get("ctx", ""))})
+            if self.path == "/api/results/put":
+                body = self._body()
+                try:
+                    n = results_put(body.get("ctx", ""), body.get("rows"))
+                except (ValueError, TypeError) as e:
+                    return self._json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
+                return self._json({"ok": True, "count": n})
             if self.path == "/api/igosil":
                 body = self._body()
                 try:
